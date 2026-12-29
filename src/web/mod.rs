@@ -9,7 +9,7 @@ use self::handlers::no_cache_header;
 use crate::{app::App, bot::BotMessage, web::admin::admin_auth, ShutdownRx};
 use aide::{
     axum::{
-        routing::{get, get_with, post, post_with},
+        routing::{get, get_with, post_with},
         ApiRouter, IntoApiResponse,
     },
     openapi::OpenApi,
@@ -63,6 +63,32 @@ pub async fn run(app: App, mut shutdown_rx: ShutdownRx, bot_tx: Sender<BotMessag
             .delete_with(admin::remove_channels, |mut op| {
                 admin::admin_auth_doc(&mut op);
                 op.tag("Admin").description("Leave the specified channels")
+            }),
+        )
+        .api_route(
+            "/optout",
+            get_with(admin::list_optouts, |mut op| {
+                admin::admin_auth_doc(&mut op);
+                op.tag("Admin")
+                    .description("List accounts hidden from public logs")
+            })
+            .post_with(admin::add_optouts, |mut op| {
+                admin::admin_auth_doc(&mut op);
+                op.tag("Admin")
+                    .description("Hide users and their channels from public logs")
+            })
+            .delete_with(admin::remove_optouts, |mut op| {
+                admin::admin_auth_doc(&mut op);
+                op.tag("Admin")
+                    .description("Restore public access to the full archive for these accounts")
+            }),
+        )
+        .api_route(
+            "/optout/{username}",
+            get_with(admin::get_optout, |mut op| {
+                admin::admin_auth_doc(&mut op);
+                op.tag("Admin")
+                    .description("Check a Twitch login or id:12345")
             }),
         )
         .route_layer(middleware::from_fn_with_state(app.clone(), admin_auth))
@@ -143,7 +169,12 @@ pub async fn run(app: App, mut shutdown_rx: ShutdownRx, bot_tx: Sender<BotMessag
                 op.description("Get user logs in a channel from the given month")
             }),
         )
-        .api_route("/optout", post(handlers::optout))
+        .api_route("/optout", post_with(handlers::optout, |op| {
+            op.description("Generate a five-minute code for !lotuslogs optout CODE in LotusLabsDev chat")
+        }))
+        .api_route("/optout/status", post_with(handlers::optout_status, |op| {
+            op.description("Check a verification using the code and private token")
+        }))
         .api_route("/capabilities", get(capabilities))
         .route("/docs", Scalar::new("/openapi.json").axum_route())
         .route("/openapi.json", get(serve_openapi))

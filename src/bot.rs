@@ -16,7 +16,7 @@ use tokio::{
 use tracing::{debug, error, info, log::warn, trace};
 use twitch_irc::{
     login::LoginCredentials,
-    message::{AsRawIRC, IRCMessage, ServerMessage},
+    message::{AsRawIRC, IRCMessage, PrivmsgMessage, ServerMessage},
     ClientConfig, SecureTCPTransport, TwitchIRCClient,
 };
 
@@ -40,6 +40,7 @@ lazy_static! {
     .unwrap();
 }
 
+const VERIFICATION_CHANNEL: &str = "lotuslabsdev";
 const COMMAND_PREFIX: &str = "!rustlog ";
 
 pub async fn run<C: LoginCredentials>(
@@ -77,6 +78,9 @@ impl Bot {
         let join_client = client.clone();
         tokio::spawn(async move {
             loop {
+                join_client
+                    .join(VERIFICATION_CHANNEL.to_owned())
+                    .expect("Invalid verification channel");
                 let channel_ids = app.config.channels.read().unwrap().clone();
 
                 let interval = match app
@@ -86,6 +90,9 @@ impl Bot {
                     Ok(users) => {
                         info!("Joining {} channels", users.len());
                         for channel_login in users.into_values() {
+                            if channel_login == VERIFICATION_CHANNEL {
+                                continue;
+                            }
                             debug!("Logging channel {channel_login}");
                             join_client
                                 .join(channel_login)
@@ -156,10 +163,13 @@ impl Bot {
         client: &TwitchClient<C>,
     ) -> anyhow::Result<()> {
         if let ServerMessage::Privmsg(privmsg) = &msg {
+            if self.handle_optout(privmsg)? {
+                return Ok(());
+            }
             trace!("Processing message {}", privmsg.message_text);
             if let Some(cmd) = privmsg.message_text.strip_prefix(COMMAND_PREFIX) {
                 if let Err(err) = self
-                    .handle_command(cmd, client, &privmsg.sender.id, &privmsg.sender.login)
+                    .handle_command(cmd, client, &privmsg.sender.login)
                     .await
                 {
                     warn!("Could not handle command {cmd}: {err:#}");
@@ -170,6 +180,33 @@ impl Bot {
         self.write_message(msg).await?;
 
         Ok(())
+    }
+
+    fn handle_optout(&self, message: &PrivmsgMessage) -> anyhow::Result<bool> {
+        let mut words = message.message_text.split_whitespace();
+        if words.next() != Some("!lotuslogs") || words.next() != Some("optout") {
+            return Ok(false);
+        }
+        // Shared chat can relay a message sent in a different Twitch room.
+        let source = message
+            .source
+            .tags
+            .0
+            .get("source-room-id")
+            .and_then(|id| id.as_deref());
+        if message.channel_login == VERIFICATION_CHANNEL
+            && source.is_none_or(|id| id == message.channel_id)
+        {
+            if let (Some(code), None) = (words.next(), words.next()) {
+                self.app.redeem_optout(
+                    &code.to_ascii_uppercase(),
+                    &message.sender.id,
+                    &message.sender.login,
+                )?;
+            }
+        }
+        // A verification command is never part of the public chat archive.
+        Ok(true)
     }
 
     fn check_admin(&self, user_login: &str) -> anyhow::Result<()> {
@@ -195,6 +232,17 @@ impl Bot {
         let irc_message = IRCMessage::from(msg);
 
         if let Some((channel_id, maybe_user_id)) = extract_channel_and_user_from_raw(&irc_message) {
+            // Joining the verification room alone must not enable logging for it.
+            if !self
+                .app
+                .config
+                .channels
+                .read()
+                .unwrap()
+                .contains(channel_id)
+            {
+                return Ok(());
+            }
             if !channel_id.is_empty() {
                 MESSAGES_RECEIVED_COUNTERS
                     .with_label_values(&[channel_id])
@@ -204,10 +252,6 @@ impl Bot {
             let timestamp = extract_raw_timestamp(&irc_message)
                 .unwrap_or_else(|| Utc::now().timestamp_millis().try_into().unwrap());
             let user_id = maybe_user_id.unwrap_or_default().to_owned();
-
-            if self.app.config.opt_out.contains_key(&user_id) {
-                return Ok(());
-            }
 
             let raw_irc = irc_message.as_raw_irc();
             let unstructured = UnstructuredMessage {
@@ -233,7 +277,6 @@ impl Bot {
         &self,
         cmd: &str,
         client: &TwitchClient<C>,
-        sender_id: &str,
         sender_login: &str,
     ) -> anyhow::Result<()> {
         debug!("Processing command {cmd}");
@@ -253,35 +296,16 @@ impl Bot {
                         .await?
                 }
                 "optout" => {
-                    self.optout_user(&args, sender_login, sender_id).await?;
+                    self.check_admin(sender_login)?;
+                    let login = args.first().context("No Twitch login provided")?;
+                    let id = self.app.get_user_id_by_name(login).await?;
+                    self.app.config.set_opt_out(&[id], true)?;
                 }
                 _ => (),
             }
         }
 
         Ok(())
-    }
-
-    async fn optout_user(
-        &self,
-        args: &[&str],
-        sender_login: &str,
-        sender_id: &str,
-    ) -> anyhow::Result<()> {
-        let arg = args.first().context("No optout code provided")?;
-        if self.app.optout_codes.remove(*arg).is_some() {
-            self.app.optout_user(sender_id).await?;
-
-            Ok(())
-        } else if self.check_admin(sender_login).is_ok() {
-            let user_id = self.app.get_user_id_by_name(arg).await?;
-
-            self.app.optout_user(&user_id).await?;
-
-            Ok(())
-        } else {
-            Err(anyhow!("Invalid optout code"))
-        }
     }
 
     async fn update_channels<C: LoginCredentials>(
@@ -316,7 +340,9 @@ impl Bot {
                     ChannelAction::Part => {
                         info!("Parting channel {channel_name}");
                         config_channels.remove(&channel_id);
-                        client.part(channel_name);
+                        if channel_name != VERIFICATION_CHANNEL {
+                            client.part(channel_name);
+                        }
                     }
                 }
             }
@@ -331,4 +357,83 @@ impl Bot {
 enum ChannelAction {
     Join,
     Part,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        app::optout::{Status, StatusRequest},
+        config::Config,
+    };
+    use std::{fs, sync::Arc};
+
+    #[tokio::test]
+    async fn only_local_lotuslabsdev_messages_can_redeem_once() {
+        let path = std::env::temp_dir().join(format!("rustlog-{}.json", uuid::Uuid::new_v4()));
+        fs::write(&path, include_str!("../config.dist.json")).unwrap();
+        let mut app = App::test_app();
+        app.config = Arc::new(Config::load(&path).unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let bot = Bot::new(app.clone(), tx);
+        let challenge = app.generate_optout().unwrap();
+        let request = StatusRequest {
+            code: challenge.code,
+            token: challenge.token,
+        };
+        let message = |channel: &str, sender: &str, source: &str| {
+            let raw = format!(
+                "@{source}badge-info=;badges=;color=;mod=0;subscriber=0;turbo=0;user-type=;display-name=Alice;emotes=;id=e9d998c3-36f1-430f-89ec-6b887c28af36;room-id=77;tmi-sent-ts=1594545155039;user-id={sender} :alice!alice@alice.tmi.twitch.tv PRIVMSG #{channel} :!lotuslogs optout {}",
+                request.code
+            );
+            PrivmsgMessage::try_from(IRCMessage::parse(&raw).unwrap()).unwrap()
+        };
+        bot.handle_optout(&message("another", "3", "")).unwrap();
+        bot.handle_optout(&message("lotuslabsdev", "3", "source-room-id=99;"))
+            .unwrap();
+        assert_eq!(app.optout_status(&request), Status::Pending);
+        let local = message("lotuslabsdev", "7", "");
+        bot.handle_optout(&local).unwrap();
+        bot.handle_optout(&message("lotuslabsdev", "3", ""))
+            .unwrap();
+        assert_eq!(
+            app.optout_status(&request),
+            Status::Completed {
+                username: "alice".into()
+            }
+        );
+        assert_eq!(
+            app.optout_status(&StatusRequest {
+                code: request.code,
+                token: "wrong".into()
+            }),
+            Status::Expired
+        );
+        let saved = Config::load(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(saved.opt_out.contains_key("7"));
+        assert!(!saved.opt_out.contains_key("3"));
+        bot.write_message(ServerMessage::Privmsg(local))
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn opt_out_keeps_logging_user_and_channel() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let bot = Bot::new(App::test_app(), tx);
+        bot.app.config.channels.write().unwrap().insert("42".into());
+        for (user, room) in [("42", "12345"), ("12345", "42")] {
+            let raw = format!(
+                "@badge-info=;badges=;color=;mod=0;subscriber=0;turbo=0;user-type=;display-name=Chatter;emotes=;id=e9d998c3-36f1-430f-89ec-6b887c28af36;room-id={room};tmi-sent-ts=1594545155039;user-id={user} :chatter!chatter@chatter.tmi.twitch.tv PRIVMSG #room :hello"
+            );
+            let msg = ServerMessage::try_from(IRCMessage::parse(&raw).unwrap()).unwrap();
+            bot.write_message(msg).await.unwrap();
+            let stored = rx.try_recv().unwrap();
+            assert_eq!(stored.user_id, user);
+            assert_eq!(stored.channel_id, room);
+            assert_eq!(stored.user_friendly_text(), "hello");
+        }
+    }
 }

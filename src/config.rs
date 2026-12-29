@@ -2,7 +2,10 @@ use anyhow::Context;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::{collections::HashSet, sync::RwLock};
+use std::{
+    collections::HashSet,
+    sync::{Mutex, RwLock},
+};
 use tracing::info;
 
 #[derive(Serialize, Deserialize)]
@@ -27,6 +30,8 @@ pub struct Config {
     pub admin_api_key: Option<String>,
     #[serde(skip)]
     config_path: Option<std::path::PathBuf>,
+    #[serde(skip)]
+    save_lock: Mutex<()>,
 }
 
 impl Config {
@@ -39,10 +44,39 @@ impl Config {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        info!("Updating config");
-        let json = serde_json::to_string_pretty(self)?;
-        fs::write(self.config_path.as_ref().expect("config path should always be available"), json)?;
+        let _guard = self.save_lock.lock().unwrap();
+        self.write(&serde_json::to_value(self)?)
+    }
 
+    pub fn set_opt_out(&self, ids: &[String], hidden: bool) -> anyhow::Result<()> {
+        let _guard = self.save_lock.lock().unwrap();
+        let mut config = serde_json::to_value(self)?;
+        let entries = config["optOut"]
+            .as_object_mut()
+            .context("Invalid optOut config")?;
+        for id in ids {
+            if hidden {
+                entries.insert(id.clone(), true.into());
+            } else {
+                entries.remove(id);
+            }
+        }
+        // Never expose a restored account or confirm a code if saving failed.
+        self.write(&config)?;
+        for id in ids {
+            if hidden {
+                self.opt_out.insert(id.clone(), true);
+            } else {
+                self.opt_out.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&self, config: &serde_json::Value) -> anyhow::Result<()> {
+        info!("Updating config");
+        let path = self.config_path.as_ref().context("Missing config path")?;
+        fs::write(path, serde_json::to_string_pretty(config)?)?;
         Ok(())
     }
 }

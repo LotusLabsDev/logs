@@ -16,13 +16,15 @@ pub enum Error {
     ParseInt(#[from] ParseIntError),
     #[error("Invalid param: {0}")]
     InvalidParam(String),
+    #[error("Too many active verification codes. Try again later.")]
+    VerificationBusy,
     #[error("Internal error")]
     Internal,
     #[error("Database error")]
     Clickhouse(#[from] clickhouse::error::Error),
-    #[error("The requested channel has opted out of being logged")]
+    #[error("The requested channel has opted out of public logs")]
     ChannelOptedOut,
-    #[error("The requested user has opted out of being logged")]
+    #[error("The requested user has opted out of public logs")]
     UserOptedOut,
     #[error("Not found")]
     NotFound,
@@ -37,6 +39,7 @@ impl IntoResponse for Error {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
             Error::ParseInt(_) | Error::InvalidParam(_) => StatusCode::BAD_REQUEST,
+            Error::VerificationBusy => StatusCode::TOO_MANY_REQUESTS,
             Error::ChannelOptedOut | Error::UserOptedOut => StatusCode::FORBIDDEN,
             Error::NotFound => StatusCode::NOT_FOUND,
         };

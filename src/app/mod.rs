@@ -1,16 +1,11 @@
 pub mod cache;
+pub mod optout;
 
 use self::cache::UsersCache;
-use crate::{
-    config::Config,
-    db::{delete_user_logs, writer::FlushBuffer},
-    error::Error,
-    Result,
-};
-use anyhow::Context;
-use dashmap::DashSet;
+use crate::{config::Config, db::writer::FlushBuffer, error::Error, Result};
+use dashmap::DashMap;
 use std::{collections::HashMap, sync::Arc};
-use tracing::{debug, info};
+use tracing::debug;
 use twitch_api::{helix::users::GetUsersRequest, twitch_oauth2::AppAccessToken, HelixClient};
 
 #[derive(Clone)]
@@ -18,13 +13,38 @@ pub struct App {
     pub helix_client: HelixClient<'static, reqwest::Client>,
     pub token: Arc<AppAccessToken>,
     pub users: UsersCache,
-    pub optout_codes: Arc<DashSet<String>>,
+    pub optout_codes: Arc<DashMap<String, optout::Verification>>,
     pub db: Arc<clickhouse::Client>,
     pub config: Arc<Config>,
     pub flush_buffer: FlushBuffer,
 }
 
 impl App {
+    #[cfg(test)]
+    pub fn test_app() -> Self {
+        let config: Config = serde_json::from_str(include_str!("../../config.dist.json")).unwrap();
+        config.opt_out.insert("42".into(), true);
+        let users = UsersCache::default();
+        users.insert("42".into(), "hidden".into());
+        users.insert("12345".into(), "visible".into());
+        Self {
+            config: Arc::new(config),
+            helix_client: HelixClient::default(),
+            token: Arc::new(AppAccessToken::from_existing_unchecked(
+                "test".into(),
+                None,
+                "test",
+                "test",
+                None,
+                None,
+            )),
+            users,
+            optout_codes: Arc::default(),
+            db: Arc::default(),
+            flush_buffer: FlushBuffer::default(),
+        }
+    }
+
     pub async fn get_users(
         &self,
         ids: Vec<String>,
@@ -125,29 +145,17 @@ impl App {
         }
     }
 
-    pub async fn optout_user(&self, user_id: &str) -> anyhow::Result<()> {
-        delete_user_logs(&self.db, user_id)
-            .await
-            .context("Could not delete logs")?;
-
-        self.config.opt_out.insert(user_id.to_owned(), true);
-        self.config.save()?;
-        info!("User {user_id} opted out");
-
-        Ok(())
-    }
-
-    pub fn check_opted_out(&self, channel_id: &str, user_id: Option<&str>) -> Result<()> {
+    pub fn check_channel_access(&self, channel_id: &str) -> Result<()> {
         if self.config.opt_out.contains_key(channel_id) {
             return Err(Error::ChannelOptedOut);
         }
+        Ok(())
+    }
 
-        if let Some(user_id) = user_id {
-            if self.config.opt_out.contains_key(user_id) {
-                return Err(Error::UserOptedOut);
-            }
+    pub fn check_user_access(&self, user_id: &str) -> Result<()> {
+        if self.config.opt_out.contains_key(user_id) {
+            return Err(Error::UserOptedOut);
         }
-
         Ok(())
     }
 }

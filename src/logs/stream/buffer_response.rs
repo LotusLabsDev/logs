@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 
 use crate::{
-    db::{schema::StructuredMessage, writer::FlushBuffer},
+    db::{schema::StructuredMessage, writer::FlushBuffer, PublicLogs},
     web::schema::LogsParams,
 };
 
@@ -20,6 +20,7 @@ impl FlushBufferResponse {
     }
 
     pub async fn new(
+        db: &PublicLogs<'_>,
         buffer: &FlushBuffer,
         channel_id: &str,
         user_id: Option<&str>,
@@ -37,6 +38,8 @@ impl FlushBufferResponse {
                 .messages_by_channel(timestamp_range, channel_id)
                 .await
         };
+
+        messages.retain(|message| db.is_visible(&message.user_id, &message.user_login));
 
         if params.reverse {
             messages.reverse();
